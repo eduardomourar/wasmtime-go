@@ -73,6 +73,201 @@ func (f *ComponentFunc) CallAsync(store Storelike, args []*ComponentVal) ([]*Com
 	for !bool(C.wasmtime_call_future_poll(future)) {
 		runtime.Gosched()
 	}
+	// See the matching comment in CallConcurrent: f/store/args must stay
+	// reachable for the whole polling loop above, not just up to the
+	// call that creates future.
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(args)
+	if cErr != nil {
+		return nil, mkError(cErr)
+	}
+
+	results := make([]*ComponentVal, resultCount)
+	for i := range results {
+		results[i] = ownComponentVal(*C.go_component_val_at_async(resultsMem, C.size_t(i)))
+	}
+	return results, nil
+}
+
+// CallConcurrent is the same as CallAsync, except it drives the call
+// through wasmtime_component_func_call_concurrent instead of
+// wasmtime_component_func_call_async, so wasmtime never traps with an
+// async-deadlock trap just because its own event loop has nothing left
+// to do while this call is still pending. Use this instead of CallAsync
+// when a host import may leave work in flight on its own background
+// thread (e.g. wasi-http's default outbound request implementation)
+// that wasmtime's own tracking does not know about.
+//
+// Returned values are owned and must be closed by the caller, same as
+// Call's.
+func (f *ComponentFunc) CallConcurrent(store Storelike, args []*ComponentVal) ([]*ComponentVal, error) {
+	typeInfo := f.Type(store)
+	if typeInfo == nil || typeInfo._ptr == nil {
+		return nil, fmt.Errorf("component function type unavailable")
+	}
+	defer typeInfo.Close()
+	resultCount := 0
+	if typeInfo.HasResult() {
+		resultCount = 1
+	}
+
+	argsMem := componentValArray(len(args))
+	if argsMem != nil {
+		defer C.free(argsMem)
+	}
+	for i, arg := range args {
+		C.go_component_val_shallow_copy_async(argsMem, C.size_t(i), arg.ptr())
+	}
+	resultsMem := componentValArray(resultCount)
+	if resultsMem != nil {
+		defer C.free(resultsMem)
+	}
+
+	var cErr *C.wasmtime_error_t
+	future := C.wasmtime_component_func_call_concurrent(
+		&f.val, store.Context(),
+		(*C.wasmtime_component_val_t)(argsMem), C.size_t(len(args)),
+		(*C.wasmtime_component_val_t)(resultsMem), C.size_t(resultCount),
+		&cErr,
+	)
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(args)
+	if cErr != nil {
+		return nil, mkError(cErr)
+	}
+	if future == nil {
+		return nil, fmt.Errorf("wasmtime_component_func_call_concurrent returned neither a future nor an error")
+	}
+	defer C.wasmtime_call_future_delete(future)
+
+	for !bool(C.wasmtime_call_future_poll(future)) {
+		runtime.Gosched()
+	}
+	// f/store/args must stay reachable for the whole polling loop above,
+	// not just up to the call that creates future: the Go GC has no
+	// visibility into the raw pointers that future holds into them on
+	// the Rust side, and a GC cycle landing mid-loop can otherwise
+	// collect and finalize them while wasmtime is still actively
+	// polling, corrupting the store's event-loop state.
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(args)
+	if cErr != nil {
+		return nil, mkError(cErr)
+	}
+
+	results := make([]*ComponentVal, resultCount)
+	for i := range results {
+		results[i] = ownComponentVal(*C.go_component_val_at_async(resultsMem, C.size_t(i)))
+	}
+	return results, nil
+}
+
+// ComponentFuncCallConcurrent is a call started by
+// ComponentFunc.StartCallConcurrent and completed by
+// ComponentFunc.FinishCallConcurrent.
+type ComponentFuncCallConcurrent struct {
+	_ptr        *C.wasmtime_component_func_call_concurrent_t
+	resultCount int
+}
+
+func (c *ComponentFuncCallConcurrent) ptr() *C.wasmtime_component_func_call_concurrent_t {
+	if c == nil || c._ptr == nil {
+		panic("component concurrent call has been closed or finished")
+	}
+	return c._ptr
+}
+
+// Close deletes a call that FinishCallConcurrent has not consumed. It is a
+// no-op if the call was already finished or closed.
+func (c *ComponentFuncCallConcurrent) Close() {
+	if c != nil && c._ptr != nil {
+		runtime.SetFinalizer(c, nil)
+		C.wasmtime_component_func_call_concurrent_delete(c._ptr)
+		c._ptr = nil
+	}
+}
+
+// StartCallConcurrent starts a call to f with args, returning a call that
+// FinishCallConcurrent completes. resultCount must equal the number of
+// results of f's function type. The function copies args, so the caller
+// may close them as soon as this returns.
+//
+// If this returns successfully, the caller must eventually pass the
+// returned call to FinishCallConcurrent, or Close it if it never will.
+func (f *ComponentFunc) StartCallConcurrent(store Storelike, args []*ComponentVal, resultCount int) (*ComponentFuncCallConcurrent, error) {
+	argsMem := componentValArray(len(args))
+	if argsMem != nil {
+		defer C.free(argsMem)
+	}
+	for i, arg := range args {
+		C.go_component_val_shallow_copy_async(argsMem, C.size_t(i), arg.ptr())
+	}
+
+	var callPtr *C.wasmtime_component_func_call_concurrent_t
+	cErr := C.wasmtime_component_func_start_call_concurrent(
+		&f.val, store.Context(),
+		(*C.wasmtime_component_val_t)(argsMem), C.size_t(len(args)), C.size_t(resultCount),
+		&callPtr,
+	)
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
+	runtime.KeepAlive(args)
+	if cErr != nil {
+		return nil, mkError(cErr)
+	}
+	if callPtr == nil {
+		return nil, fmt.Errorf("wasmtime_component_func_start_call_concurrent returned neither a call nor an error")
+	}
+
+	call := &ComponentFuncCallConcurrent{_ptr: callPtr, resultCount: resultCount}
+	runtime.SetFinalizer(call, func(call *ComponentFuncCallConcurrent) { call.Close() })
+	return call, nil
+}
+
+// FinishCallConcurrent completes a call started by StartCallConcurrent,
+// polling its wasmtime_call_future_t to completion. It takes ownership of
+// call: the caller must not use or Close call again after this returns,
+// whether or not it returns an error.
+//
+// Returned values are owned and must be closed by the caller, same as
+// Call's.
+func (f *ComponentFunc) FinishCallConcurrent(store Storelike, call *ComponentFuncCallConcurrent) ([]*ComponentVal, error) {
+	resultCount := call.resultCount
+	callPtr := call.ptr()
+	runtime.SetFinalizer(call, nil)
+	call._ptr = nil
+
+	resultsMem := componentValArray(resultCount)
+	if resultsMem != nil {
+		defer C.free(resultsMem)
+	}
+
+	var cErr *C.wasmtime_error_t
+	future := C.wasmtime_component_func_finish_call_concurrent(
+		&f.val, store.Context(), callPtr,
+		(*C.wasmtime_component_val_t)(resultsMem), C.size_t(resultCount),
+		&cErr,
+	)
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
+	if cErr != nil {
+		return nil, mkError(cErr)
+	}
+	if future == nil {
+		return nil, fmt.Errorf("wasmtime_component_func_finish_call_concurrent returned neither a future nor an error")
+	}
+	defer C.wasmtime_call_future_delete(future)
+
+	for !bool(C.wasmtime_call_future_poll(future)) {
+		runtime.Gosched()
+	}
+	// f/store must stay reachable for the whole polling loop above, same
+	// reason as in CallConcurrent.
+	runtime.KeepAlive(f)
+	runtime.KeepAlive(store)
 	if cErr != nil {
 		return nil, mkError(cErr)
 	}
